@@ -1,5 +1,23 @@
 # Changelog — psc-secpsc-api
 
+## [2026-12-03]
+
+### Ajouté
+
+#### API PM (personnes morales)
+- `GET /pm?identifier=&identifierType=&limit=` : structures dont un identifiant (FINESS site, SIRET, SIREN, FINESS EJ,
+  RPPS rang) vaut `identifier` (9 à 14 caractères). `identifierType` (1, 3 ou 4) est contrôlé mais pas utilisé.
+- `GET /pm/search?legalCommercialName=&activitySectorCode=&postalCode=&limit=` : raison sociale (3 caractères minimum,
+  tous les mots), filtres secteur et début de code postal (`^[0-9AB]{2,5}$`).
+- Réponse `PersonneMoraleDto` : `identifierType` (calculé par le SEC PSC), `identifier`, `legalCommercialName`,
+  `postalCode`, `communeCode` (INSEE), `idEJ` (FINESS EJ), `activitySectorCode`. Une ligne par établissement
+  (type + identifiant + SIRET + EJ + code postal), FINESS d'abord.
+- Relais HTTP vers l'index des structures de psc-ps-api (`/v2/structure`, `/v2/structure/search`) ; erreur de ps-api → 500.
+- Paramètre invalide → 400 avec `ApiError` (`faultyFields`, `faultyValues`, `errorMessage`, `path`).
+- `openapi-spec.yaml` : routes PM ajoutées ; schéma `ApiError` aligné sur la classe réellement renvoyée.
+
+---
+
 ## [2026-07-02]
 
 ### Ajouté
