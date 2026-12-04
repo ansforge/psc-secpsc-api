@@ -5,7 +5,8 @@ info:
     SECPSC : API PSI (ProSanté Connect - Plateforme de Services d'Identité) pour la gestion des utilisateurs
     Cette API permet de rechercher, créer et mettre à jour les utilisateurs dans le système PSC PSI.
     - Mise à jour du 17/03/2026 : Ajout d'un endpoint de recherche de professionnels de santé par nom et/ou prénom, qui retourne leurs identifiants nationaux et raisons sociales.
-  version: 1.1.0
+    - Mise à jour du 03/12/2026 : Ajout de l'API PM (personnes morales) : recherche des structures d'exercice par identifiant (`GET /pm`) et par raison sociale (`GET /pm/search`).
+  version: 1.2.0
   contact:
     name: ANS - Agence du Numérique en Santé
     url: https://esante.gouv.fr
@@ -263,7 +264,7 @@ paths:
   /user/force:
     delete:
       operationId: forceDeleteUser
-      summary: Supprimer définitivement un utilisateur (PREPROD UNIQUEMENT)
+      summary: Supprimer définitivement un utilisateur
       description: |
         Supprime physiquement l'utilisateur de la base de données (hard delete).
         Cette opération est irréversible. L'utilisateur et toutes ses données seront définitivement effacés.
@@ -437,8 +438,283 @@ paths:
               schema:
                 $ref: '#/components/schemas/GenericInternalServerErrorDto'
 
+  /pm:
+    get:
+      operationId: rechercherPmParIdentifiant
+      summary: Rechercher une personne morale par identifiant
+      description: |
+        Cherche `identifier` dans **tous** les identifiants de la structure :
+        FINESS site, SIRET site, SIREN site, FINESS d'entité juridique (idEJ) et identifiant RPPS rang.
+
+        - Un **SIRET** partagé par plusieurs structures renvoie toutes ces structures (FINESS en premier).
+        - Un **FINESS d'entité juridique** renvoie tous ses sites (ex. `750712184`, AP-HP : 107 sites).
+
+        `identifierType` est accepté pour compatibilité mais **n'est pas utilisé** : la recherche porte
+        toujours sur tous les identifiants.
+
+        ✅ Disponible dans le **bac à sable**.
+      tags:
+        - rechercher-pm-controller
+      parameters:
+        - name: identifier
+          in: query
+          required: true
+          description: FINESS (9 car.), SIRET (14 chiffres), SIREN (9 chiffres) ou identifiant RPPS rang.
+          schema:
+            type: string
+            minLength: 9
+            maxLength: 14
+          examples:
+            siret:
+              summary: SIRET partagé par 3 structures
+              value: "26750045200201"
+            finessSite:
+              summary: FINESS site
+              value: "750100232"
+            finessEJ:
+              summary: FINESS d'entité juridique (renvoie tous ses sites)
+              value: "750712184"
+        - name: identifierType
+          in: query
+          required: false
+          description: |
+            Type d'identifiant : `1` FINESS, `3` SIRET, `4` RPPS rang.
+            **Non utilisé pour l'instant** (accepté puis ignoré) : l'identifiant est cherché dans tous les champs.
+          schema:
+            $ref: '#/components/schemas/IdentifierType'
+        - name: limit
+          in: query
+          required: false
+          description: Nombre maximum de résultats.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Liste des personnes morales trouvées (tableau vide si aucune)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PersonneMoraleDto'
+              examples:
+                siret:
+                  summary: identifier=26750045200201 (FINESS en premier)
+                  value:
+                    - identifierType: "1"
+                      identifier: "750100232"
+                      legalCommercialName: "GHU APHP NUP SITE BICHAT C BERNARD"
+                      postalCode: "75877"
+                      communeCode: "75118"
+                      idEJ: "750712184"
+                      activitySectorCode: "SA01"
+                    - identifierType: "1"
+                      identifier: "750078370"
+                      legalCommercialName: "CVI HOPITAL BICHAT CLAUDE BERNARD"
+                      postalCode: "75018"
+                      communeCode: "75118"
+                      idEJ: "750712184"
+                      activitySectorCode: "SA12"
+                    - identifierType: "3"
+                      identifier: "26750045200201"
+                      legalCommercialName: "etablissement public de santé"
+                      postalCode: "75018"
+                      communeCode: "75118"
+                      idEJ: ""
+                      activitySectorCode: "SA62"
+                vide:
+                  summary: Identifiant inconnu
+                  value: []
+        '400':
+          description: Paramètre absent ou invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Erreur interne serveur
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericInternalServerErrorDto'
+
+  /pm/search:
+    get:
+      operationId: rechercherPmParRaisonSociale
+      summary: Rechercher des personnes morales par raison sociale
+      description: |
+        Recherche dans la **raison sociale** de la structure (`legalCommercialName` — pas l'enseigne commerciale).
+
+        - Tous les mots saisis doivent être présents (ET), dans n'importe quel ordre.
+        - Mots entiers : `bichat` trouve « HOPITAL BICHAT », `bicha` ne trouve rien.
+        - Insensible à la casse, aux accents et au pluriel (`centre` trouve « CENTRES DE SANTE »).
+        - Filtres facultatifs : code secteur d'activité, code postal.
+        - Tri : FINESS en premier, puis les structures qui ont le plus de PS rattachés.
+
+        ⚠️ La recherche porte sur le nom officiel RPPS/FINESS : `hopital bichat` ne ramène pas l'hôpital principal,
+        dont la raison sociale est « GHU APHP NUP SITE BICHAT C BERNARD ».
+
+        ❌ **Non disponible dans le bac à sable.**
+      tags:
+        - rechercher-pm-controller
+      parameters:
+        - name: legalCommercialName
+          in: query
+          required: true
+          description: Mots de la raison sociale (3 caractères minimum).
+          schema:
+            type: string
+            minLength: 3
+            example: "bichat"
+        - name: activitySectorCode
+          in: query
+          required: false
+          description: Code secteur d'activité (nomenclature TRE_R02-SecteurActivite), recherche exacte. Ex. `SA01`.
+          schema:
+            type: string
+        - name: postalCode
+          in: query
+          required: false
+          description: Code postal exact ou début de code postal (`75`, `750`…) pour filtrer par département.
+          schema:
+            type: string
+            pattern: '^[0-9AB]{2,5}$'
+        - name: limit
+          in: query
+          required: false
+          description: Nombre maximum de résultats.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Liste des personnes morales trouvées (tableau vide si aucune)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PersonneMoraleDto'
+              examples:
+                bichat:
+                  summary: legalCommercialName=bichat&postalCode=75 (5 premiers résultats)
+                  value:
+                    - identifierType: "1"
+                      identifier: "750100232"
+                      legalCommercialName: "GHU APHP NUP SITE BICHAT C BERNARD"
+                      postalCode: "75877"
+                      communeCode: "75118"
+                      idEJ: "750712184"
+                      activitySectorCode: "SA01"
+                    - identifierType: "1"
+                      identifier: "750033938"
+                      legalCommercialName: "CMP NEY HOPITAL BICHAT"
+                      postalCode: "75018"
+                      communeCode: "75118"
+                      idEJ: "750712184"
+                      activitySectorCode: "SA01"
+                    - identifierType: "1"
+                      identifier: "750027369"
+                      legalCommercialName: "CH BICHAT MAISON BLANCHE-CTRE CHRONOS"
+                      postalCode: "75018"
+                      communeCode: "75118"
+                      idEJ: "750062036"
+                      activitySectorCode: "SA01"
+                    - identifierType: "1"
+                      identifier: "750054959"
+                      legalCommercialName: "EFS IDF SITE BICHAT"
+                      postalCode: "75018"
+                      communeCode: "75118"
+                      idEJ: "930019229"
+                      activitySectorCode: "SA37"
+                    - identifierType: "3"
+                      identifier: "41983026000016"
+                      legalCommercialName: "ASS URGENCE MEDIC ET CHIR HOPITAL BICHAT"
+                      postalCode: "75018"
+                      communeCode: "75118"
+                      idEJ: ""
+                      activitySectorCode: "SA43"
+                filtreSecteur:
+                  summary: legalCommercialName=pathologie bichat&activitySectorCode=SA09&postalCode=75 (structures C et R fusionnées en une ligne)
+                  value:
+                    - identifierType: "3"
+                      identifier: "43257898700039"
+                      legalCommercialName: "CENTRE DE PATHOLOGIE BICHAT"
+                      postalCode: "75010"
+                      communeCode: "75056"
+                      idEJ: ""
+                      activitySectorCode: "SA09"
+        '400':
+          description: Paramètre absent ou invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Erreur interne serveur
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericInternalServerErrorDto'
+
 components:
   schemas:
+    IdentifierType:
+      type: string
+      enum: ["1", "3", "4"]
+      description: |
+        Type d'identifiant de la structure :
+        - `1` : FINESS
+        - `3` : SIRET
+        - `4` : RPPS rang
+
+    PersonneMoraleDto:
+      type: object
+      description: Personne morale (structure d'exercice). Même format pour les deux recherches.
+      required:
+        - identifierType
+        - identifier
+      properties:
+        identifierType:
+          allOf:
+            - $ref: '#/components/schemas/IdentifierType'
+          description: Type de l'identifiant renvoyé, calculé par le SEC PSC (pas repris de la requête).
+        identifier:
+          type: string
+          description: |
+            Identifiant de la structure, avec priorité FINESS : FINESS site › SIRET site › RPPS rang.
+            Source : ancien identifiant de structure sans son premier caractère.
+          example: "750100232"
+        legalCommercialName:
+          type: string
+          description: Raison sociale du site (`structure.legalCommercialName`).
+          example: "GHU APHP NUP SITE BICHAT C BERNARD"
+        postalCode:
+          type: string
+          description: Code postal (`structure.postalCode`).
+          example: "75877"
+        communeCode:
+          type: string
+          description: Code commune INSEE (`structure.communeCode`). Peut être vide.
+          example: "75118"
+        idEJ:
+          type: string
+          description: |
+            FINESS de l'entité juridique (`structure.legalEstablishmentFINESS`).
+            Vide pour les structures sans FINESS.
+          example: "750712184"
+        activitySectorCode:
+          type: string
+          description: |
+            Code secteur d'activité de la situation d'exercice (`workSituations[].activitySectorCode`,
+            nomenclature TRE_R02-SecteurActivite, ex. `SA01` établissement public de santé). Peut être vide.
+          example: "SA01"
+
     User:
       type: object
       required:
@@ -596,20 +872,32 @@ components:
 
     ApiError:
       type: object
+      description: Format des erreurs renvoyées par l'API (classe ApiError).
       properties:
-        code:
-          type: string
-          description: Code d'erreur
-          example: "USER_NOT_FOUND"
-        message:
-          type: string
-          description: Message d'erreur
-          example: "Utilisateur non trouvé"
         timestamp:
           type: string
           format: date-time
-          description: Horodatage de l'erreur
-          example: "2024-01-15T10:30:00Z"
+          description: Instant auquel s'est produit l'erreur
+          example: "2026-12-03T10:30:00+01:00"
+        faultyFields:
+          type: array
+          items:
+            type: string
+          description: Liste des champs invalides
+          example: ["legalCommercialName"]
+        faultyValues:
+          type: array
+          items: {}
+          description: Valeurs reçues pour ces champs
+          example: ["ab"]
+        errorMessage:
+          type: string
+          description: Message d'erreur
+          example: "legalCommercialName doit contenir au moins 3 caractères"
+        path:
+          type: string
+          description: Route appelée
+          example: "/pm/search"
 
     ErrorDto:
       type: object
